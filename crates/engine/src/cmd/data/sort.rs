@@ -173,28 +173,41 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         }
         // Move whole lines (cells with formulas adjusted for relative references).
         let lanes: Vec<u32> = if by_cols { (body.start.row..=body.end.row).collect() } else { (body.start.col..=body.end.col).collect() };
+        // Reordering is the inverse of `order`: `dst_of[src] = dst`.
+        let dst_of: Vec<u32> = {
+            let mut v = vec![0u32; order.len()];
+            for (dst_i, &src_i) in order.iter().enumerate() {
+                if let Some(slot) = v.get_mut(src_i as usize) {
+                    *slot = dst_i as u32;
+                }
+            }
+            v
+        };
         // Notes and hyperlinks hang off a cell, not a row, so they travel with the row they
         // describe — the way cell pictures and row heights do. Collect them before inserting,
         // so a swap can't resurrect one from a destination that is also a source.
-        let side: Vec<(CellRef, Comment)> = order
-            .iter()
-            .enumerate()
-            .flat_map(|(dst_i, &src_i)| lanes.iter().map(move |&k| (src_i, dst_i as u32, k)))
-            .filter_map(|(src_i, dst_i, k)| sh.comments.get(&line(src_i, k)).map(|cm| (line(dst_i, k), cm.clone())))
-            .collect();
-        let links: Vec<(CellRef, Hyperlink)> = order
-            .iter()
-            .enumerate()
-            .flat_map(|(dst_i, &src_i)| lanes.iter().map(move |&k| (src_i, dst_i as u32, k)))
-            .filter_map(|(src_i, dst_i, k)| sh.hyperlinks.get(&line(src_i, k)).map(|h| (line(dst_i, k), h.clone())))
-            .collect();
+        let moved_to = |c: &CellRef| -> Option<CellRef> {
+            if !body.contains(*c) {
+                return None;
+            }
+            let (src_i, k) = if by_cols { (c.col - body.start.col, c.row) } else { (c.row - body.start.row, c.col) };
+            dst_of.get(src_i as usize).map(|&dst_i| line(dst_i, k))
+        };
+        let side: Vec<(CellRef, Comment)> = sh.comments.iter().filter_map(|(c, cm)| moved_to(c).map(|at| (at, cm.clone()))).collect();
+        let links: Vec<(CellRef, Hyperlink)> = sh.hyperlinks.iter().filter_map(|(c, h)| moved_to(c).map(|at| (at, h.clone()))).collect();
         let mut moved: Vec<(CellRef, Option<Cell>)> = Vec::with_capacity(body.count() as usize);
         let mut pictures = Vec::new();
         for (dst_i, &src_i) in order.iter().enumerate() {
+            // A row sort walks each source row's stored cells once; `lanes` ascends like the row.
+            let mut stored = (!by_cols).then(|| sh.cells.row(body.start.row + src_i, body.start.col, body.end.col).peekable());
             for &k in &lanes {
                 let src = line(src_i, k);
                 let dst = line(dst_i as u32, k);
-                let mut cell = sh.cell(src).cloned();
+                let found = match stored.as_mut() {
+                    Some(row) => row.next_if(|&(col, _)| col == k).map(|(_, c)| c),
+                    None => sh.cell(src),
+                };
+                let mut cell = found.cloned();
                 if let Some(c) = cell.as_mut()
                     && let Some(f) = &c.formula
                     && let Some(e) = f.expr()
@@ -212,17 +225,7 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         let heights: Vec<Option<LineInfo>> =
             if by_cols { vec![] } else { order.iter().map(|&i| sh.rows.get(&(body.start.row + i)).copied()).collect() };
         // Floating objects anchored inside the sorted body travel with their lines, unless they
-        // are pinned absolutely ("Don't move or size with cells", `editAs="absolute"`). Reordering
-        // is the inverse of `order`: `dst_of[src] = dst`.
-        let dst_of: Vec<u32> = {
-            let mut v = vec![0u32; order.len()];
-            for (dst_i, &src_i) in order.iter().enumerate() {
-                if let Some(slot) = v.get_mut(src_i as usize) {
-                    *slot = dst_i as u32;
-                }
-            }
-            v
-        };
+        // are pinned absolutely ("Don't move or size with cells", `editAs="absolute"`).
         // The object's own geometry (its top-left anchor cell, offset and size) is read from the
         // pre-sort `sh`; a two-cell object's bottom-right cell is derived from its size here so it
         // can be re-fitted to the lines it spans after the sort.
@@ -238,20 +241,20 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             })
             .collect();
         let shm = cx.sheet_mut(sheet)?;
-        for (c, cell) in &moved {
+        let mut changed = Vec::with_capacity(moved.len());
+        for (c, cell) in moved {
             match cell {
-                Some(x) => shm.set_cell(*c, x.clone()),
+                Some(x) => shm.set_cell(c, x),
                 None => {
-                    shm.remove_cell(*c);
+                    shm.remove_cell(c);
                 }
             }
+            changed.push(c);
         }
         // Every cell of the body is the destination of exactly one source cell, so clearing the
         // body and inserting the permuted entries is the same permutation the cells went through.
-        for c in body.iter() {
-            shm.comments.remove(&c);
-            shm.hyperlinks.remove(&c);
-        }
+        shm.comments.retain(|c, _| !body.contains(*c));
+        shm.hyperlinks.retain(|c, _| !body.contains(*c));
         for (at, cm) in side {
             shm.comments.insert(at, cm);
         }
@@ -289,9 +292,7 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         for (a, n) in shm.object_anchors_mut().zip(new_anchors) {
             *a = n;
         }
-        for (c, _) in moved {
-            cx.changed.push((sheet, c));
-        }
+        cx.changed.extend(changed.into_iter().map(|c| (sheet, c)));
         cx.structural = true;
         Ok(Json::Null)
     })?;
