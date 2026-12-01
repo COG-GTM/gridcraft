@@ -193,8 +193,12 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             let (src_i, k) = if by_cols { (c.col - body.start.col, c.row) } else { (c.row - body.start.row, c.col) };
             dst_of.get(src_i as usize).map(|&dst_i| line(dst_i, k))
         };
-        let side: Vec<(CellRef, Comment)> = sh.comments.iter().filter_map(|(c, cm)| moved_to(c).map(|at| (at, cm.clone()))).collect();
-        let links: Vec<(CellRef, Hyperlink)> = sh.hyperlinks.iter().filter_map(|(c, h)| moved_to(c).map(|at| (at, h.clone()))).collect();
+        // Cells order by row, so the body's rows bound the entries a sort can touch.
+        let body_rows = CellRef::new(body.start.row, 0)..=CellRef::new(body.end.row, u32::MAX);
+        let side: Vec<(CellRef, Comment)> =
+            sh.comments.range(body_rows.clone()).filter_map(|(c, cm)| moved_to(c).map(|at| (at, cm.clone()))).collect();
+        let links: Vec<(CellRef, Hyperlink)> =
+            sh.hyperlinks.range(body_rows.clone()).filter_map(|(c, h)| moved_to(c).map(|at| (at, h.clone()))).collect();
         let mut moved: Vec<(CellRef, Option<Cell>)> = Vec::with_capacity(body.count() as usize);
         let mut pictures = Vec::new();
         for (dst_i, &src_i) in order.iter().enumerate() {
@@ -253,8 +257,14 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
         }
         // Every cell of the body is the destination of exactly one source cell, so clearing the
         // body and inserting the permuted entries is the same permutation the cells went through.
-        shm.comments.retain(|c, _| !body.contains(*c));
-        shm.hyperlinks.retain(|c, _| !body.contains(*c));
+        let stale: Vec<CellRef> = shm.comments.range(body_rows.clone()).map(|(c, _)| *c).filter(|c| body.contains(*c)).collect();
+        for c in stale {
+            shm.comments.remove(&c);
+        }
+        let stale: Vec<CellRef> = shm.hyperlinks.range(body_rows).map(|(c, _)| *c).filter(|c| body.contains(*c)).collect();
+        for c in stale {
+            shm.hyperlinks.remove(&c);
+        }
         for (at, cm) in side {
             shm.comments.insert(at, cm);
         }
